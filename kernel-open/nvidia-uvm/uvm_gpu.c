@@ -3070,6 +3070,7 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
 {
     NV_STATUS status = NV_OK;
     uvm_gpu_t *gpu = NULL;
+    uvm_gpu_t *pinned_gpu = NULL;
     uvm_parent_gpu_t *parent_gpu;
     UvmGpuInfo *gpu_info = NULL;
     UvmGpuClientInfo client_info = {0};
@@ -3094,7 +3095,25 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
             goto error_free_gpu_info;
     }
 
+    // Pin an existing, unpartitioned GPU while RM validates this client.
+    // First registration and SMC partition selection stay serialized.
+    if (parent_gpu && !parent_gpu->smc.enabled && parent_gpu->gpus[0]) {
+        pinned_gpu = parent_gpu->gpus[0];
+        uvm_gpu_retain(pinned_gpu);
+        uvm_mutex_unlock(&g_uvm_global.global_lock);
+    }
+
     status = uvm_rm_locked_call(nvUvmInterfaceGetGpuInfo(gpu_uuid, &client_info, gpu_info));
+
+    if (pinned_gpu) {
+        uvm_mutex_lock(&g_uvm_global.global_lock);
+        if (status == NV_OK &&
+            (gpu_info->smcEnabled || parent_gpu->smc.enabled ||
+             uvm_parent_gpu_get_by_uuid_locked(gpu_uuid) != parent_gpu ||
+             parent_gpu->gpus[0] != pinned_gpu))
+            status = NV_ERR_BUSY_RETRY;
+    }
+
     if (status != NV_OK)
         goto error_unregister;
 
@@ -3141,9 +3160,10 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
         goto error_unregister;
     }
 #endif
-    else {
+    else if (!pinned_gpu) {
         atomic64_inc(&gpu->retained_count);
     }
+    // A successful fast path transfers the retained reference to the caller.
 
     *gpu_out = gpu;
 
@@ -3152,7 +3172,9 @@ static NV_STATUS gpu_retain_by_uuid_locked(const NvProcessorUuid *gpu_uuid,
     return status;
 
 error_unregister:
-    if (parent_gpu == NULL)
+    if (pinned_gpu)
+        uvm_gpu_release_locked(pinned_gpu);
+    else if (parent_gpu == NULL)
         uvm_rm_locked_call_void(nvUvmInterfaceUnregisterGpu(gpu_uuid));
 error_free_gpu_info:
     uvm_kvfree(gpu_info);
