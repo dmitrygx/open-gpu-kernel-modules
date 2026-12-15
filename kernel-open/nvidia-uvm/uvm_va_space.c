@@ -523,6 +523,7 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     uvm_gpu_t *gpu;
     uvm_gpu_id_t gpu_id;
     uvm_processor_mask_t *retained_gpus = &va_space->registered_gpus_teardown;
+    bool has_retained_gpus;
     LIST_HEAD(deferred_free_list);
 
     // Remove the VA space from the global list before we start tearing things
@@ -649,7 +650,11 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
         uvm_va_space_mm_unregister(va_space);
     UVM_ASSERT(!uvm_va_space_mm_alive(&va_space->va_space_mm));
 
-    uvm_mutex_lock(&g_uvm_global.global_lock);
+    // Only the GPU/peer release loop below accesses global GPU state.
+    // Save this decision: the loop consumes the teardown mask.
+    has_retained_gpus = !uvm_processor_mask_empty(retained_gpus);
+    if (has_retained_gpus)
+        uvm_mutex_lock(&g_uvm_global.global_lock);
 
     // Release the GPUs and their peer counts. Do not use
     // for_each_gpu_in_mask for the outer loop as it reads the GPU
@@ -678,7 +683,8 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
     UVM_ASSERT(bitmap_empty(va_space->enabled_peers, UVM_MAX_UNIQUE_GPU_PAIRS));
     UVM_ASSERT(bitmap_empty(va_space->enabled_peers_teardown, UVM_MAX_UNIQUE_GPU_PAIRS));
 
-    uvm_mutex_unlock(&g_uvm_global.global_lock);
+    if (has_retained_gpus)
+        uvm_mutex_unlock(&g_uvm_global.global_lock);
 
     uvm_kvfree(va_space->mapping);
     uvm_kvfree(va_space);
