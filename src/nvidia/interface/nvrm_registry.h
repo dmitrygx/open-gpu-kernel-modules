@@ -848,6 +848,14 @@
 
 //
 // Type DWORD
+// Limit simultaneous RM API lock waiters per UVM device for channel
+// retain, bind, stop and release. A slot covers acquisition only.
+// 1..65535 enables the limit. Missing, zero or out of range disables it.
+//
+#define NV_REG_STR_RM_CHANNEL_API_WAIT_LIMIT                  "RMChannelApiWaitLimit"
+
+//
+// Type DWORD
 // This regkey restricts profiling capabilities (creation of profiling objects
 // and access to profiling-related registers) to admin only.
 // 0 - (default - disabled)
