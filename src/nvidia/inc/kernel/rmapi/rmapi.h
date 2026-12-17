@@ -110,6 +110,8 @@ NvBool rmapiLockIsWriteOwner(void);
  * Retrieve total RM API lock wait and hold times
  */
 void rmapiLockGetTimes(NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS *);
+NvU64 rmapiLockGetMaxHold(void);
+NvU64 rmapiLockGetMaxHoldTime(void);
 
 /**
  * Indicates current thread is in the RTD3 PM path (rm_transition_dynamic_power) which

@@ -50,6 +50,15 @@ typedef struct
     PORT_ATOMIC NvU64   totalWaitTime;
     PORT_ATOMIC NvU64   totalRwHoldTime;
     PORT_ATOMIC NvU64   totalRoHoldTime;
+
+    // GPUINFRA-2437 diagnostics: per-module hold time and the longest hold.
+    PORT_ATOMIC NvU64   modHoldTime[64];
+    PORT_ATOMIC NvU64   maxHoldTime;
+    PORT_ATOMIC NvU32   maxHoldModule;
+    PORT_ATOMIC NvU32   maxHoldTid;
+    PORT_ATOMIC NvU64   lastAcquireNs;
+    PORT_ATOMIC NvU32   lastModule;
+    PORT_ATOMIC NvU32   lastTid;
 } RMAPI_LOCK;
 
 RsServer          g_resServ;
@@ -679,6 +688,14 @@ rmapiLockAcquire(NvU32 flags, NvU32 module)
             threadStateResetTimeout(NULL);
         }
 
+        //
+        // GPUINFRA-2437 diagnostics: remember which module acquired the
+        // lock. The release path attributes the hold time to it.
+        //
+        portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastModule, module);
+        portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastTid, (NvU32)threadId);
+        portAtomicExSetU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, timestamp);
+
         NvP64 *pStartTime = tlsEntryAcquire(g_RmApiLock.tlsEntryId);
         if (pStartTime != NULL)
         {
@@ -727,6 +744,26 @@ rmapiLockRelease(void)
                       !portSyncExSafeToSleep(),
                       0,
                       timestamp);
+
+    //
+    // GPUINFRA-2437 diagnostics: per-module hold time. The module is
+    // captured by the acquiring thread; nested acquisitions keep the
+    // outermost value because rmapiLockAcquire refuses recursion.
+    //
+    {
+        NvU64 held = timestamp - portAtomicExAddU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, 0);
+        NvU32 mod = portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.lastModule, 0);
+        NvU64 prev;
+        if (mod < NV_ARRAY_ELEMENTS(g_RmApiLock.modHoldTime))
+            portAtomicExAddU64((volatile NvU64 *)&g_RmApiLock.modHoldTime[mod], held);
+        prev = portAtomicExAddU64((volatile NvU64 *)&g_RmApiLock.maxHoldTime, 0);
+        if (held > prev &&
+            portAtomicExCompareAndSwapU64((volatile NvU64 *)&g_RmApiLock.maxHoldTime, held, prev))
+        {
+            portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.maxHoldModule, mod);
+            portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.maxHoldTid, portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.lastTid, 0));
+        }
+    }
 
     if (g_RmApiLock.threadId == threadId)
     {
@@ -779,6 +816,24 @@ rmapiLockGetTimes(NV0000_CTRL_SYSTEM_GET_LOCK_TIMES_PARAMS *pParams)
     pParams->waitApiLock   = g_RmApiLock.totalWaitTime;
     pParams->holdRoApiLock = g_RmApiLock.totalRoHoldTime;
     pParams->holdRwApiLock = g_RmApiLock.totalRwHoldTime;
+}
+
+//
+// GPUINFRA-2437: expose the module that held the RM API lock the longest.
+// The value is a packed (module, tid) pair, only for local diagnostics.
+//
+NvU64
+rmapiLockGetMaxHold(void)
+{
+    NvU32 mod = portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.maxHoldModule, 0);
+    NvU32 tid = portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.maxHoldTid, 0);
+    return ((NvU64)mod << 32) | tid;
+}
+
+NvU64
+rmapiLockGetMaxHoldTime(void)
+{
+    return portAtomicExAddU64((volatile NvU64 *)&g_RmApiLock.maxHoldTime, 0);
 }
 
 //

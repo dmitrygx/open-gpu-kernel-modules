@@ -856,6 +856,14 @@
 
 //
 // Type DWORD
+// GPUINFRA-2437: include the longest RM API lock hold in the GPU UUID
+// control result. The value is packed into the upper bits and is only
+// meant for local lock diagnostics.
+//
+#define NV_REG_STR_RM_LOCK_TRACE_UUID                         "RMLockTraceUuid"
+
+//
+// Type DWORD
 // This regkey restricts profiling capabilities (creation of profiling objects
 // and access to profiling-related registers) to admin only.
 // 0 - (default - disabled)

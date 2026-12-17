@@ -37,6 +37,7 @@
 #include "resserv/rs_server.h"
 #include "resserv/rs_access_map.h"
 #include "nvBldVer.h"
+#include "nvrm_registry.h"
 #include "nvVer.h"
 #include "platform/nvpcf.h"
 #include "mem_mgr/mem.h"
@@ -4611,6 +4612,22 @@ cliresCtrlCmdGpuGetUuidInfo_IMPL
     pParams->gpuId = pGpu->gpuId;
     pParams->deviceInstance = gpuGetDeviceInstance(pGpu);
     pParams->subdeviceInstance = gpumgrGetSubDeviceInstanceFromGpu(pGpu);
+
+    //
+    // GPUINFRA-2437 diagnostics: expose the longest RM API lock hold to a
+    // local observer. The value is packed into the upper bits of the
+    // deviceInstance, which is otherwise only 8 bits wide.
+    //
+    {
+        NvU32 trace = 0;
+        if (osReadRegistryDword(NULL, NV_REG_STR_RM_LOCK_TRACE_UUID, &trace) == NV_OK)
+        {
+            NvU64 maxHold = rmapiLockGetMaxHold();
+            NvU64 maxHoldTime = rmapiLockGetMaxHoldTime();
+            pParams->deviceInstance |= (NvU32)(maxHold & 0xFFFFu) << 8;
+            pParams->deviceInstance |= (NvU32)(maxHoldTime / 1000000ULL) << 16;
+        }
+    }
 
     return NV_OK;
 }
