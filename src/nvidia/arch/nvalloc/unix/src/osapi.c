@@ -61,6 +61,10 @@
 #include "rmapi/resource_fwd_decls.h"
 #include <nv-kernel-rmapi-ops.h>
 #include <rmobjexportimport.h>
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+#include "mc_abi.h"
+#endif
+
 #include "nv-reg.h"
 #include "nv-firmware-registry.h"
 #include "core/hal_mgr.h"
@@ -2892,6 +2896,10 @@ NV_STATUS NV_API_CALL rm_validate_ioctls(
     #define _RM_IOCTL_ENTRY(_cmd, _type) \
         { .cmdKey = ((_cmd) & 0xFF), .paramSize = sizeof(_type),}
         /*rm_ioctls */
+
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+        _RM_IOCTL_ENTRY(MC_CTRL_NR, McCtrlRequest),
+#endif
         _RM_IOCTL_ENTRY(NV_ESC_ALLOC_OS_EVENT, nv_ioctl_alloc_os_event_t),
         _RM_IOCTL_ENTRY(NV_ESC_FREE_OS_EVENT, nv_ioctl_free_os_event_t),
         _RM_IOCTL_ENTRY(NV_ESC_RM_GET_EVENT_DATA, NVOS41_PARAMETERS),
@@ -2942,6 +2950,37 @@ NV_STATUS NV_API_CALL rm_ioctl(
     //
     switch (Command)
     {
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+        case MC_CTRL_NR:
+        {
+            extern NvU32 mcCtrlLookupExport(RmObjExportHandle,McCtrlRequest *);
+            McCtrlRequest *req = pData;
+            RM_API_CONTEXT context = {0};
+            RM_API *api;
+            if (!(pNv->flags & NV_FLAG_CONTROL) || dataSize!=sizeof(*req) ||
+                !((req->abi==MC_CTRL_ABI_V1 && req->op<=MC_CTRL_OP_ENABLE_EXCLUDE_SELF) ||
+                  (req->abi==MC_CTRL_ABI_V2 &&
+                   (req->op==MC_CTRL_OP_ENABLE_EXCLUDE_SELF || req->op==MC_CTRL_OP_DISABLE_EXCLUDE_SELF)))) {
+                rmStatus=NV_ERR_INVALID_ARGUMENT;
+                break;
+            }
+            req->rows=0;
+            req->status=MC_CTRL_STATUS_BUSY;
+            threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+            api=rmapiGetInterface(RMAPI_EXTERNAL);
+            if (rmapiPrologue(api,&context)==NV_OK) {
+                if (rmapiLockAcquire(RMAPI_LOCK_FLAGS_NONE,RM_LOCK_MODULES_OSAPI)==NV_OK) {
+                    req->status=MC_CTRL_STATUS_INVALID_FD;
+                    if (nvfp->handles && nvfp->maxHandles==1 && nvfp->handles[0])
+                        req->status=mcCtrlLookupExport(nvfp->handles[0],req);
+                    rmapiLockRelease();
+                }
+                rmapiEpilogue(api,&context);
+            }
+            threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+            break;
+        }
+#endif
         case NV_ESC_ALLOC_OS_EVENT:
         {
             nv_ioctl_alloc_os_event_t *pApi = pData;

@@ -146,6 +146,7 @@
 --undefined=nvlink_lib_initialize
 --undefined=nvlink_lib_unload
 --undefined=nvlink_lib_ioctl_ctrl
+--undefined=nvswitch_lib_mc_pilot
 --undefined=nvswitch_lib_register_device
 --undefined=nvswitch_lib_unregister_device
 --undefined=nvswitch_lib_initialize_device

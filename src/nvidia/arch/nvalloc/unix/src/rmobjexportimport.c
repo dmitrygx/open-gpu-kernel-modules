@@ -557,6 +557,21 @@ done:
     return status;
 }
 
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+#include "mc_abi.h"
+extern NvU32 mcCtrlForObject(RsResource *,McCtrlRequest *);
+NvU32 mcCtrlLookupExport(RmObjExportHandle,McCtrlRequest *);
+NvU32 mcCtrlLookupExport(RmObjExportHandle h,McCtrlRequest *req)
+{
+    RsResourceRef *ref=NULL;
+    if (!h || !RmValidateHandleAgainstInternalHandles(h) ||
+        !mapFind(&objExportHandleMap,h) ||
+        serverutilGetResourceRef(hObjExportRmClient,h,&ref)!=NV_OK ||
+        !ref || !ref->pResource) return MC_CTRL_STATUS_INVALID_FD;
+    return mcCtrlForObject(ref->pResource,req);
+}
+#endif
+
 void RmFreeObjExportHandle(RmObjExportHandle hObject)
 {
     if (!RmValidateHandleAgainstInternalHandles(hObject))

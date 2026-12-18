@@ -62,6 +62,14 @@
 
 #include "gpu/gpu_fabric_probe.h"
 #include "gpu_mgr/gpu_mgr.h"
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+#include "mc_abi.h"
+extern void *nvswitch_os_mc_owner(NvU64 *);
+extern void nvswitch_os_mc_release(void *,void *);
+extern NvU32 nvswitch_os_mc_pilot(void *,NvU64,NvU64,NvU64,NvU32,NvU32,McCtrlRequest *,void **);
+NvU32 mcCtrlForObject(RsResource *,McCtrlRequest *);
+#endif
+
 
 typedef struct mem_multicast_fabric_attach_mem_info_node
 {
@@ -149,6 +157,13 @@ typedef struct mem_multicast_fabric_descriptor
 
     // Unique handle assigned for the multicast team by FM
     NvU64 mcTeamHandle;
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+    void *pilotOwner;
+    NvU64 pilotBase;
+    NvU64 pilotEpoch;
+    void *pilotPlan;
+#endif
+
 
     // Status of the multicast team
     NV_STATUS mcTeamStatus;
@@ -370,6 +385,10 @@ _memMulticastFabricDescriptorCleanup
     if (pMulticastFabricDesc->pLock != NULL)
         portSyncRwLockDestroy(pMulticastFabricDesc->pLock);
 
+
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+    nvswitch_os_mc_release(pMulticastFabricDesc->pilotOwner,pMulticastFabricDesc->pilotPlan);
+#endif
     portMemFree(pMulticastFabricDesc);
 }
 
@@ -400,6 +419,10 @@ _memMulticastFabricDescriptorAlloc
              portMemAllocatorGetGlobalNonPaged());
 
     pMulticastFabricDesc->refCount = 1;
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+    pMulticastFabricDesc->pilotOwner=nvswitch_os_mc_owner(&pMulticastFabricDesc->pilotEpoch);
+#endif
+
     pMulticastFabricDesc->mcTeamStatus = NV_ERR_NOT_READY;
     pMulticastFabricDesc->localAttachedGpusMask = 0;
     pMulticastFabricDesc->alignment  = pAllocParams->alignment;
@@ -1634,12 +1657,61 @@ _memMulticastFabricAttachGpuPostProcessor
         goto installMemDesc;
     }
 
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+    pMulticastFabricDesc->pilotBase=mcAddressBase;
+#endif
+
 installMemDesc:
     _memMulticastFabricInstallMemDesc(pMulticastFabricDesc, pMemDesc, mcTeamHandle, status);
 
      if ((status != NV_OK) && (mcTeamStatus == NV_OK))
          _memMulticastFabricSendInbandRequest(pGpu, pMulticastFabricDesc, MEM_MULTICAST_FABRIC_TEAM_RELEASE_REQUEST);
 }
+
+#if defined(__linux__) && defined(INCLUDE_NVSWITCH_LIB)
+// Called under the exclusive RMAPI lock, with the exporting file pinned by ioctl.
+NvU32 mcCtrlForObject(RsResource *resource,McCtrlRequest *req)
+{
+    static const NvU8 buses[8]={0x18,0x2a,0x3a,0x5d,0x9a,0xab,0xba,0xdb};
+    MemoryMulticastFabric *obj=dynamicCast(resource,MemoryMulticastFabric);
+    MEM_MULTICAST_FABRIC_DESCRIPTOR *d;
+    MEM_MULTICAST_FABRIC_GPU_INFO *g;
+    NvU32 gpuMask, i, mask=0, n=0, rc=MC_CTRL_STATUS_INVALID_GROUP;
+    if (!obj || obj->bImported) return MC_CTRL_STATUS_WRONG_OBJECT;
+    d=obj->pMulticastFabricDesc;
+    if (!d || !d->pilotOwner) return MC_CTRL_STATUS_NOT_OWNER;
+    gpuMask=d->localAttachedGpusMask;
+    if (!gpuMask) return MC_CTRL_STATUS_INVALID_GROUP;
+    if (rmGpuGroupLockAcquire(0,GPU_LOCK_GRP_MASK,GPUS_LOCK_FLAGS_NONE,
+                               RM_LOCK_MODULES_MEM,&gpuMask)!=NV_OK) return MC_CTRL_STATUS_BUSY;
+    portSyncRwLockAcquireWrite(d->pLock);
+    if (!_memMulticastFabricIsPrime(d->allocFlags) || d->mcTeamStatus!=NV_OK ||
+        d->bInbandReqInProgress || !d->bMemdescInstalled || !d->mcTeamHandle ||
+        !d->pMemDesc || !d->refCount || !d->pilotBase ||
+        d->pilotBase!=memdescGetPte(d->pMemDesc,AT_GPU,0) ||
+        d->numMaxGpus!=d->numAttachedGpus || d->localAttachedGpusMask!=gpuMask ||
+        (d->numMaxGpus!=2 && d->numMaxGpus!=4 && d->numMaxGpus!=8))
+        goto out;
+    for (g=listHead(&d->gpuInfoList);g!=NULL;g=listNext(&d->gpuInfoList,g)) {
+        if (!g->pGpu || g->attachEventId || !g->bMcflaAlloc || !g->pAttachMemInfoTree) {
+            rc=MC_CTRL_STATUS_NOT_BOUND;
+            goto out;
+        }
+        if (gpuGetDomain(g->pGpu) || gpuGetDevice(g->pGpu)) {rc=MC_CTRL_STATUS_UNSUPPORTED_TOPOLOGY; goto out;}
+        for (i=0;i<8;i++) if (gpuGetBus(g->pGpu)==buses[i]) break;
+        if (i==8 || (mask & NVBIT(i))) {rc=MC_CTRL_STATUS_UNSUPPORTED_TOPOLOGY; goto out;}
+        mask |= NVBIT(i);
+        n++;
+    }
+    if (n!=d->numMaxGpus) goto out;
+    rc=nvswitch_os_mc_pilot(d->pilotOwner,d->pilotEpoch,d->mcTeamHandle,
+                             d->pilotBase,mask,n,req,&d->pilotPlan);
+out:
+    portSyncRwLockReleaseWrite(d->pLock);
+    rmGpuGroupLockRelease(gpuMask,GPUS_LOCK_FLAGS_NONE);
+    return rc;
+}
+#endif
 
 NV_STATUS
 memorymulticastfabricTeamSetupResponseCallback

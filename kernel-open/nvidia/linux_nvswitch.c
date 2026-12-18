@@ -201,6 +201,7 @@ typedef struct
 } NVSWITCH;
 
 static NVSWITCH nvswitch = {0};
+static atomic64_t mc_pilot_epoch = ATOMIC64_INIT(1);
 
 // NvSwitch event
 typedef struct nvswitch_event_t
@@ -694,6 +695,7 @@ nvswitch_device_release
 
     if (private->capability_fds.fabric_mgmt >= 0)
     {
+        atomic64_inc(&mc_pilot_epoch);
         nvlink_cap_release(private->capability_fds.fabric_mgmt);
         private->capability_fds.fabric_mgmt = -1;
     }
@@ -956,6 +958,69 @@ nvswitch_ctl_check_version(NVSWITCH_CHECK_VERSION_PARAMS *p)
     }
 
     return 0;
+}
+
+#include <linux/pid.h>
+#include "mc_abi.h"
+// Default off. 1 = only validate, 2 = allow changes on complete local groups.
+// The dedicated node must be drained before changing or restarting FM.
+static unsigned int mc_pilot_mode;
+module_param_named(NvSwitchMcPilot, mc_pilot_mode, uint, 0600);
+MODULE_PARM_DESC(NvSwitchMcPilot, "LS10 lab only: 0 off, 1 probe, 2 enable per owned multicast group");
+static bool mc_pilot_broken;
+void *nvswitch_os_mc_owner(NvU64 *);
+void nvswitch_os_mc_release(void *, void *);
+NvU32 nvswitch_os_mc_pilot(void *, NvU64, NvU64, NvU64, NvU32, NvU32, McCtrlRequest *, void **);
+extern NvU32 nvswitch_lib_mc_pilot(nvswitch_device **, NvU64, NvU64, NvU64, NvU32, NvU32, McCtrlRequest *, void **);
+
+void *nvswitch_os_mc_owner(NvU64 *epoch)
+{
+    if (!current->mm || !READ_ONCE(mc_pilot_mode)) return NULL;
+    *epoch=(NvU64)atomic64_read(&mc_pilot_epoch);
+    // Take a reference to the original thread group. PID reuse cannot grant access.
+    return get_pid(task_tgid(current));
+}
+void nvswitch_os_mc_release(void *pid, void *saved)
+{
+    // Do not touch hardware here. FM owns final release and may reuse this MCID.
+    if (saved) nvswitch_os_free(saved);
+    if (pid) put_pid((struct pid *)pid);
+}
+NvU32 nvswitch_os_mc_pilot(void *owner, NvU64 epoch, NvU64 team, NvU64 base,
+                              NvU32 mask, NvU32 count, McCtrlRequest *req, void **saved)
+{
+    NVSWITCH_DEV *dev, *locked[4];
+    nvswitch_device *devices[4] = {NULL};
+    NvU32 n=0, rc=MC_CTRL_STATUS_BUSY;
+    unsigned int mode=READ_ONCE(mc_pilot_mode);
+    if (!owner || !current->mm || owner!=task_tgid(current)) return MC_CTRL_STATUS_NOT_OWNER;
+    if ((mode!=1 && mode!=2) || (req->op!=MC_CTRL_OP_PROBE && mode!=2)) return MC_CTRL_STATUS_DISABLED;
+    if (!nvswitch.initialized || !NV_MAY_SLEEP() || in_atomic() || irqs_disabled() ||
+        !mutex_trylock(&nvswitch.driver_mutex)) return MC_CTRL_STATUS_BUSY;
+    if (mc_pilot_broken) {rc=MC_CTRL_STATUS_RECOVERY_REQUIRED; goto done;}
+    if ((NvU64)atomic64_read(&mc_pilot_epoch)!=epoch) {rc=MC_CTRL_STATUS_STALE_MAPPING; goto done;}
+    list_for_each_entry(dev,&nvswitch.devices,list_node) {
+        unsigned int bus=NV_PCI_BUS_NUMBER(dev->pci_dev);
+        if (n==4 || NV_PCI_DOMAIN_NUMBER(dev->pci_dev)!=0 ||
+            bus<5 || bus>8 || dev->pci_dev->devfn || devices[bus-5]) {rc=MC_CTRL_STATUS_UNSUPPORTED_TOPOLOGY; goto done;}
+        if (!mutex_trylock(&dev->device_mutex)) goto done;
+        locked[n++]=dev;
+        if (dev->unusable || !dev->lib_device || nvswitch_is_device_blacklisted(dev)) {rc=MC_CTRL_STATUS_UNSUPPORTED_TOPOLOGY; goto done;}
+        devices[bus-5]=dev->lib_device;
+    }
+    if (n!=4) {rc=MC_CTRL_STATUS_UNSUPPORTED_TOPOLOGY; goto done;}
+    if (READ_ONCE(mc_pilot_mode)!=mode) {rc=MC_CTRL_STATUS_DISABLED; goto done;}
+    rc=nvswitch_lib_mc_pilot(devices,team,epoch,base,mask,count,req,saved);
+    if (rc==MC_CTRL_STATUS_RECOVERY_REQUIRED) {
+        mc_pilot_broken=true;
+        pr_err("nvidia-nvswitch: MC pilot stopped after incomplete rollback, drain this node\n");
+    }
+    pr_info_ratelimited("nvidia-nvswitch: mc-pilot op=%u members=%x rows=%u status=%u\n",
+                        req->op,mask,req->rows,rc);
+done:
+    while (n) mutex_unlock(&locked[--n]->device_mutex);
+    mutex_unlock(&nvswitch.driver_mutex);
+    return rc;
 }
 
 static void
@@ -1451,6 +1516,7 @@ nvswitch_remove
     // the device unusable.
     //
     mutex_lock(&nvswitch_dev->device_mutex);
+    atomic64_inc(&mc_pilot_epoch);
     nvswitch_dev->unusable = NV_TRUE;
     mutex_unlock(&nvswitch_dev->device_mutex);
 
