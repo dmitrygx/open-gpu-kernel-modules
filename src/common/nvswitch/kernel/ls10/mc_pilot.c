@@ -15,6 +15,11 @@ typedef struct {
     McRow scratch;
 } McOp;
 
+typedef struct {
+    McPlan plan; // Always original -> current, even after several mode changes.
+    NvU32 flags;
+} McActive;
+
 static NvBool readMap(void *ctx,NvU32 sw,NVSWITCH_GET_REMAP_POLICY_PARAMS *p)
 {
     McOp *op=ctx;
@@ -65,11 +70,24 @@ NvU32 nvswitch_lib_mc_pilot(nvswitch_device **devs,NvU64 team,NvU64 generation,N
                               NvU32 members,NvU32 count,McCtrlRequest *req,void **state)
 {
     McOp *op;
-    McPlan *prior=*state, *plan, *save=NULL;
+    McActive *active=*state, *save=NULL;
+    McPlan *prior=active ? &active->plan : NULL, *plan;
+    NvU32 flags;
     McReader reader={0,readMap,readRoute};
     McBackend backend={0,pinned,matches,replace};
     NvU32 i,result=MC_CTRL_STATUS_INVALID_ROUTES;
     int ret;
+    if (!mcCtrlValidRequest(req)) return MC_CTRL_STATUS_BAD_REQUEST;
+    if (req->abi==MC_CTRL_ABI_V3) {
+        flags=req->op;
+        if (flags & MC_CTRL_UPDATE_BALANCE_ONLY) {
+            if (!active) return MC_CTRL_STATUS_BAD_REQUEST;
+            flags=MC_CTRL_FLAG_EXCLUDE_SELF | (flags & MC_CTRL_FLAG_BALANCE_PORTS);
+        }
+    } else {
+        flags=req->op==MC_CTRL_OP_ENABLE_EXCLUDE_SELF ?
+              (active ? active->flags : MC_CTRL_FLAG_EXCLUDE_SELF) : 0;
+    }
     for (i=0;i<4;i++) {
         nvswitch_device *dev=devs[i];
         if (!dev || !NVSWITCH_IS_DEVICE_INITIALIZED(dev) ||
@@ -89,43 +107,52 @@ NvU32 nvswitch_lib_mc_pilot(nvswitch_device **devs,NvU64 team,NvU64 generation,N
             mcCheckRemaps(&op->shadow,&labWiring,prior,&reader)!=MC_OK)
             goto done;
         if (req->abi==MC_CTRL_ABI_V1) { result=MC_CTRL_STATUS_ALREADY_ACTIVE; goto done; }
-        // Verify the exact optimized rows, even for an idempotent request.
-        // Prepare the inverse transition on private scratch storage. Never
-        // change the descriptor's immutable saved plan on a partial failure.
-        plan->lease=prior->lease;
-        plan->count=prior->count;
+        req->rows=prior->count;
         for (i=0;i<prior->count;++i) {
             const McChange *c=&prior->changes[i];
             if (!matches(op,&prior->lease,&c->before,&c->after)) goto done;
-            plan->changes[i].before=c->before;
-            plan->changes[i].before.row=c->after;
-            plan->changes[i].after=c->before.row;
         }
-        req->rows=plan->count;
-        if (req->op==MC_CTRL_OP_ENABLE_EXCLUDE_SELF) { result=MC_CTRL_STATUS_OK; goto done; }
-        if (req->op!=MC_CTRL_OP_DISABLE_EXCLUDE_SELF) { result=MC_CTRL_STATUS_BAD_REQUEST; goto done; }
+        if (flags==active->flags) { result=MC_CTRL_STATUS_OK; goto done; }
+
+        // Derive every destination from the original routes. Never balance
+        // an already transformed plan or lose the original restore points.
+        result=MC_CTRL_STATUS_INVALID_ROUTES;
+        if (mcPlanBegin(plan,&prior->lease)!=MC_OK) goto done;
+        for (i=0;i<prior->count;++i) {
+            const McObservation *orig=&prior->changes[i].before;
+            if (flags) {
+                if (mcPlanAdd(plan,&labWiring,orig)!=MC_OK) goto done;
+            } else {
+                plan->changes[i].before=*orig;
+                plan->changes[i].after=orig->row;
+                ++plan->count;
+            }
+        }
     } else {
         if (mcScan(&op->shadow,&labWiring,op->pinned,count,&reader)!=MC_OK) goto done;
         req->rows=plan->count;
-        if (req->op==MC_CTRL_OP_PROBE || req->op==MC_CTRL_OP_DISABLE_EXCLUDE_SELF) {
-            result=MC_CTRL_STATUS_OK;
-            goto done;
-        }
-        if (req->op!=MC_CTRL_OP_ENABLE_EXCLUDE_SELF) { result=MC_CTRL_STATUS_BAD_REQUEST; goto done; }
-        // Allocate before the first write. Owned by this descriptor only.
+        if (!flags) { result=MC_CTRL_STATUS_OK; goto done; }
+    }
+    if ((flags & MC_CTRL_FLAG_BALANCE_PORTS) && mcBalancePorts(plan,&labWiring)!=MC_OK)
+        goto done;
+    if (flags) {
         save=nvswitch_os_malloc(sizeof(*save));
         if (!save) { result=MC_CTRL_STATUS_BUSY; goto done; }
+        save->plan=*plan;
+        save->flags=flags;
+    }
+    // Roll back a failed transition to the immediately preceding mode.
+    // Publish the new descriptor state only after the last verified write.
+    if (prior) {
+        for (i=0;i<prior->count;++i)
+            plan->changes[i].before.row=prior->changes[i].after;
     }
     ret=mcApply(plan,&labWiring,&backend);
     if (ret==MC_OK) {
-        if (save) {
-            *save=*plan;
-            *state=save;
-            save=NULL;
-        } else {
-            *state=NULL;
-            nvswitch_os_free(prior);
-        }
+        if (save) save->plan.dirty=NV_TRUE;
+        *state=save;
+        save=NULL;
+        if (active) nvswitch_os_free(active);
         result=MC_CTRL_STATUS_OK;
     } else {
         result=ret==MC_QUARANTINE ? MC_CTRL_STATUS_RECOVERY_REQUIRED :

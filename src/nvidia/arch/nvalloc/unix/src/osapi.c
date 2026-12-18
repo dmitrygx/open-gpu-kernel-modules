@@ -2958,9 +2958,7 @@ NV_STATUS NV_API_CALL rm_ioctl(
             RM_API_CONTEXT context = {0};
             RM_API *api;
             if (!(pNv->flags & NV_FLAG_CONTROL) || dataSize!=sizeof(*req) ||
-                !((req->abi==MC_CTRL_ABI_V1 && req->op<=MC_CTRL_OP_ENABLE_EXCLUDE_SELF) ||
-                  (req->abi==MC_CTRL_ABI_V2 &&
-                   (req->op==MC_CTRL_OP_ENABLE_EXCLUDE_SELF || req->op==MC_CTRL_OP_DISABLE_EXCLUDE_SELF)))) {
+                !mcCtrlValidRequest(req)) {
                 rmStatus=NV_ERR_INVALID_ARGUMENT;
                 break;
             }

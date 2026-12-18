@@ -282,6 +282,7 @@ SRCS += ../common/nvswitch/kernel/ls10/ls10.c
 SRCS += ../common/nvswitch/kernel/ls10/skip_self_ls10.c
 SRCS += ../common/nvswitch/kernel/ls10/shadow.c
 SRCS += ../common/nvswitch/kernel/ls10/mc_pilot.c
+SRCS += ../common/nvswitch/kernel/ls10/mc_balance.c
 SRCS += ../common/nvswitch/kernel/ls10/minion_ls10.c
 SRCS += ../common/nvswitch/kernel/ls10/multicast_ls10.c
 SRCS += ../common/nvswitch/kernel/ls10/pmgr_ls10.c

@@ -60,6 +60,7 @@ enum McResult {
 int mcPlanBegin(McPlan *, const McLease *);
 int mcPlanAdd(McPlan *, const McWiring *, const McObservation *);
 int mcPlanSeal(const McPlan *, const McWiring *);
+int mcBalancePorts(McPlan *, const McWiring *);
 int mcApply(McPlan *, const McWiring *, const McBackend *);
 int mcRestore(McPlan *, const McBackend *);
 #endif

@@ -994,7 +994,9 @@ NvU32 nvswitch_os_mc_pilot(void *owner, NvU64 epoch, NvU64 team, NvU64 base,
     NvU32 n=0, rc=MC_CTRL_STATUS_BUSY;
     unsigned int mode=READ_ONCE(mc_pilot_mode);
     if (!owner || !current->mm || owner!=task_tgid(current)) return MC_CTRL_STATUS_NOT_OWNER;
-    if ((mode!=1 && mode!=2) || (req->op!=MC_CTRL_OP_PROBE && mode!=2)) return MC_CTRL_STATUS_DISABLED;
+    // V3 op zero restores the original routes. Only the V1 probe is read-only.
+    if (mode != 2 && !(mode == 1 && req->abi == MC_CTRL_ABI_V1 && req->op == MC_CTRL_OP_PROBE))
+        return MC_CTRL_STATUS_DISABLED;
     if (!nvswitch.initialized || !NV_MAY_SLEEP() || in_atomic() || irqs_disabled() ||
         !mutex_trylock(&nvswitch.driver_mutex)) return MC_CTRL_STATUS_BUSY;
     if (mc_pilot_broken) {rc=MC_CTRL_STATUS_RECOVERY_REQUIRED; goto done;}
