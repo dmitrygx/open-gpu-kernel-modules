@@ -4620,7 +4620,8 @@ cliresCtrlCmdGpuGetUuidInfo_IMPL
     //
     {
         NvU32 trace = 0;
-        if (osReadRegistryDword(NULL, NV_REG_STR_RM_LOCK_TRACE_UUID, &trace) == NV_OK)
+        if (osReadRegistryDword(NULL, NV_REG_STR_RM_LOCK_TRACE_UUID, &trace) == NV_OK &&
+            trace == 1)
         {
             NvU64 maxHold = rmapiLockGetMaxHold();
             NvU64 maxHoldTime = rmapiLockGetMaxHoldTime();
