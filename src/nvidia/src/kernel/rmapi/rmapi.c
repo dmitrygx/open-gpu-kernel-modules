@@ -59,7 +59,6 @@ typedef struct
     PORT_ATOMIC NvU64   lastAcquireNs;
     PORT_ATOMIC NvU32   lastModule;
     PORT_ATOMIC NvU32   lastTid;
-    PORT_ATOMIC NvU32   traceEnabled;
 } RMAPI_LOCK;
 
 RsServer          g_resServ;
@@ -701,7 +700,6 @@ rmapiLockAcquire(NvU32 flags, NvU32 module)
             portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastModule, module);
             portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastTid, (NvU32)threadId);
             portAtomicExSetU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, timestamp);
-            portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.traceEnabled, 1);
 
             //
             // Store start time to track lock hold time. This is done
@@ -753,7 +751,6 @@ rmapiLockRelease(void)
     // captured by the acquiring thread; nested acquisitions keep the
     // outermost value because rmapiLockAcquire refuses recursion.
     //
-    if (portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.traceEnabled, 0) != 0)
     {
         NvU64 held = timestamp - portAtomicExAddU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, 0);
         NvU32 mod = portAtomicAddU32((volatile NvU32 *)&g_RmApiLock.lastModule, 0);
