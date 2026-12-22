@@ -4624,8 +4624,9 @@ cliresCtrlCmdGpuGetUuidInfo_IMPL
         {
             NvU64 maxHold = rmapiLockGetMaxHold();
             NvU64 maxHoldTime = rmapiLockGetMaxHoldTime();
-            pParams->deviceInstance |= (NvU32)(maxHold & 0xFFFFu) << 8;
-            pParams->deviceInstance |= (NvU32)(maxHoldTime / 1000000ULL) << 16;
+            NvU32 packed = (NvU32)(maxHold & 0xFFFFu) << 8;
+            packed |= (NvU32)(maxHoldTime / 1000000ULL) << 16;
+            pParams->deviceInstance = packed;
         }
     }
 
