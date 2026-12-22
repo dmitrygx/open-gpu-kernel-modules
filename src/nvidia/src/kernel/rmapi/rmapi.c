@@ -688,17 +688,19 @@ rmapiLockAcquire(NvU32 flags, NvU32 module)
             threadStateResetTimeout(NULL);
         }
 
-        //
-        // GPUINFRA-2437 diagnostics: remember which module acquired the
-        // lock. The release path attributes the hold time to it.
-        //
-        portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastModule, module);
-        portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastTid, (NvU32)threadId);
-        portAtomicExSetU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, timestamp);
-
         NvP64 *pStartTime = tlsEntryAcquire(g_RmApiLock.tlsEntryId);
         if (pStartTime != NULL)
         {
+            //
+            // GPUINFRA-2437 diagnostics: remember which module acquired the
+            // lock. The release path attributes the hold time to it. This is
+            // written unconditionally (not only when lock time collection is
+            // enabled) and after the TLS entry is known to be valid.
+            //
+            portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastModule, module);
+            portAtomicSetU32((volatile NvU32 *)&g_RmApiLock.lastTid, (NvU32)threadId);
+            portAtomicExSetU64((volatile NvU64 *)&g_RmApiLock.lastAcquireNs, timestamp);
+
             //
             // Store start time to track lock hold time. This is done
             // regardless of the value of PDB_PROP_SYS_RM_LOCK_TIME_COLLECT since
