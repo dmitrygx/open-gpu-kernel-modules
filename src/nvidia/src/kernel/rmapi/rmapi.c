@@ -729,9 +729,8 @@ rmapiLockRelease(void)
     NvU64 timestamp;
     NvU64 startTime = 0;
 
-    // Fetch start of hold time from TLS if measuring lock times
-    if (pSys->getProperty(pSys, PDB_PROP_SYS_RM_LOCK_TIME_COLLECT))
-        startTime = (NvU64) tlsEntryGet(g_RmApiLock.tlsEntryId);
+    // GPUINFRA-2437: always fetch the hold start, the diagnostics need it.
+    startTime = (NvU64) tlsEntryGet(g_RmApiLock.tlsEntryId);
 
     timestamp = osGetMonotonicTimeNs();
 
