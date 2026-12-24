@@ -7893,24 +7893,10 @@ NV_STATUS nvGpuOpsGetGpuIds(const NvU8 *pUuid,
     THREAD_STATE_NODE threadState;
     NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS gpuIdInfoParams = {{0}};
     NvHandle clientHandle = 0;
-    NvU32 apiLockFlags = RMAPI_LOCK_FLAGS_NONE;
-    NvU32 diag = 0;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
-    //
-    // UUID lookup only reads the cached GPU identity. It does not need the
-    // all-GPU lock or an exclusive API lock, so do not make every caller of
-    // this path wait behind unrelated RM operations. The temporary client
-    // allocation still requires the API lock for WRITE and is serialized by
-    // the RM semaphore below.
-    //
-    if (osReadRegistryDword(NULL, NV_REG_STR_RM_GPU_IDS_API_LOCK_READ, &diag) == NV_OK &&
-        diag == 1)
-        apiLockFlags = RMAPI_LOCK_FLAGS_READ;
-
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
-    nvStatus = _nvGpuOpsLocksAcquire(apiLockFlags,
-                                     NV01_NULL_OBJECT, NULL, 0, 0, 0, &acquiredLocks);
+    nvStatus = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_NONE, NV01_NULL_OBJECT, NULL, &acquiredLocks);
     if (nvStatus != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
