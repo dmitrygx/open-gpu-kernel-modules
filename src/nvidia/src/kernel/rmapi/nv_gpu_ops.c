@@ -7907,7 +7907,7 @@ NV_STATUS nvGpuOpsGetGpuIds(const NvU8 *pUuid,
     if (osReadRegistryDword(NULL, NV_REG_STR_RM_GPU_IDS_API_LOCK_READ, &diag) == NV_OK &&
         diag == 1)
     {
-        NV_PRINTF(LEVEL_INFO, "GPUINFRA-2437: RmGpuIdsApiLockRead=1\n");
+        NV_PRINTF(LEVEL_WARNING, "GPUINFRA-2437: RmGpuIdsApiLockRead=1\n");
         apiLockFlags = RMAPI_LOCK_FLAGS_READ;
     }
 
