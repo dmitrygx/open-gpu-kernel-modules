@@ -7897,6 +7897,8 @@ NV_STATUS nvGpuOpsGetGpuIds(const NvU8 *pUuid,
     NvU32 diag = 0;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
+    NV_PRINTF(LEVEL_WARNING, "GPUINFRA-2437: nvGpuOpsGetGpuIds entered\n");
+
     //
     // UUID lookup only reads the cached GPU identity. It does not need the
     // all-GPU lock or an exclusive API lock, so do not make every caller of
