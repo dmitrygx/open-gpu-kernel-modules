@@ -126,6 +126,7 @@
 #include <mmu/gmmu_fmt.h>
 #include <nv_uvm_types.h>
 #include <nv_uvm_user_types.h>
+#include <nvrm_registry.h>
 #include <gpu/rpc/objrpc.h>
 #include <gpu/uvm/uvm.h>
 #include <os/os.h>
@@ -292,6 +293,7 @@ struct gpuDevice
     MemdescMap         kern2PhysDescrMap;
 
     PORT_MUTEX         *pPagingChannelRpcMutex;
+    PORT_SEMAPHORE     *pChannelApiWaiters;
 };
 
 struct gpuAddressSpace
@@ -550,6 +552,7 @@ static NV_STATUS _nvGpuOpsLocksAcquireWithClientLockFlags(NvU32 rmApiLockFlags,
                                                           NvU32 numLocksNeeded,
                                                           NvU32 deviceInstance1,
                                                           NvU32 deviceInstance2,
+                                                          PORT_SEMAPHORE *pChannelApiWaiters,
                                                           nvGpuOpsLockSet *acquiredLocks)
 {
     NV_STATUS status;
@@ -575,7 +578,26 @@ static NV_STATUS _nvGpuOpsLocksAcquireWithClientLockFlags(NvU32 rmApiLockFlags,
     }
     acquiredLocks->isRmSemaAcquired = NV_TRUE;
 
-    status = rmapiLockAcquire(rmApiLockFlags, RM_LOCK_MODULES_GPU_OPS);
+    //
+    // Only channel callers supply a semaphore. Never wait for a slot
+    // recursively, in atomic context, or for a conditional acquisition.
+    // Preserve rmapiLockAcquire's own validation on those paths.
+    //
+    if ((pChannelApiWaiters != NULL) &&
+        !(rmApiLockFlags & RMAPI_LOCK_FLAGS_COND_ACQUIRE) &&
+        portSyncExSafeToSleep() && !rmapiLockIsOwner() &&
+        (rmGpuLocksGetOwnedMask() == 0))
+    {
+        portSyncSemaphoreAcquire(pChannelApiWaiters);
+        status = rmapiLockAcquire(rmApiLockFlags, RM_LOCK_MODULES_GPU_OPS);
+        // Return the slot even on failure, before taking client or GPU locks.
+        portSyncSemaphoreReleaseOutOfOrder(pChannelApiWaiters);
+    }
+    else
+    {
+        status = rmapiLockAcquire(rmApiLockFlags, RM_LOCK_MODULES_GPU_OPS);
+    }
+
     if (status != NV_OK)
     {
         _nvGpuOpsLocksRelease(acquiredLocks);
@@ -673,7 +695,9 @@ static NV_STATUS _nvGpuOpsLocksAcquire(NvU32 rmApiLockFlags,
                                        NvU32 deviceInstance2,
                                        nvGpuOpsLockSet *acquiredLocks)
 {
-    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, LOCK_ACCESS_WRITE, hClient, ppClient, numLocksNeeded, deviceInstance1, deviceInstance2, acquiredLocks);
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, LOCK_ACCESS_WRITE, hClient, ppClient,
+                                                    numLocksNeeded, deviceInstance1, deviceInstance2,
+                                                    NULL, acquiredLocks);
 }
 
 static NV_STATUS _nvGpuOpsLocksAcquireAll(NvU32 rmApiLockFlags,
@@ -688,7 +712,20 @@ static NV_STATUS _nvGpuOpsLocksAcquireAllWithClientLockFlags(NvU32 rmApiLockFlag
                                                              NvHandle hClient, RsClient **ppClient,
                                                              nvGpuOpsLockSet *acquiredLocks)
 {
-    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, clientLockFlags, hClient, ppClient, 3, 0, 0, acquiredLocks);
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(rmApiLockFlags, clientLockFlags, hClient, ppClient,
+                                                    3, 0, 0, NULL, acquiredLocks);
+}
+
+// The GPU address space or retained channel keeps the device alive.
+// Keep the original API mode, client write lock and full GPU mask.
+static NV_STATUS _nvGpuOpsChannelLocksAcquire(struct gpuDevice *device,
+                                              NvHandle hClient,
+                                              RsClient **ppClient,
+                                              nvGpuOpsLockSet *acquiredLocks)
+{
+    return _nvGpuOpsLocksAcquireWithClientLockFlags(RMAPI_LOCK_FLAGS_READ, LOCK_ACCESS_WRITE,
+                                                    hClient, ppClient, 3, 0, 0,
+                                                    device->pChannelApiWaiters, acquiredLocks);
 }
 
 static NV_STATUS _nvGpuOpsGetGpuFromDevice(struct gpuDevice *device, OBJGPU **ppGpu)
@@ -2153,6 +2190,22 @@ static NV_STATUS _nvGpuOpsGetDeviceArchByGpuId(struct gpuSession *session,
     return status;
 }
 
+static PORT_SEMAPHORE *_nvGpuOpsCreateChannelApiWaiters(void)
+{
+    PORT_SEMAPHORE *pWaiters;
+    NvU32 limit;
+
+    if ((osReadRegistryDword(NULL, NV_REG_STR_RM_CHANNEL_API_WAIT_LIMIT, &limit) != NV_OK) ||
+        (limit == 0) || (limit > NV_U16_MAX))
+        return NULL;
+
+    pWaiters = portSyncSemaphoreCreate(portMemAllocatorGetGlobalNonPaged(), limit);
+    if (pWaiters == NULL)
+        NV_PRINTF(LEVEL_WARNING, "Cannot limit channel API waiters on this device\n");
+
+    return pWaiters;
+}
+
 NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
                                const gpuInfo *pGpuInfo,
                                const NvProcessorUuid *gpuUuid,
@@ -2270,6 +2323,7 @@ NV_STATUS nvGpuOpsDeviceCreate(struct gpuSession *session,
         }
     }
 
+    device->pChannelApiWaiters = _nvGpuOpsCreateChannelApiWaiters();
     *outDevice = device;
     return NV_OK;
 
@@ -2375,6 +2429,9 @@ NV_STATUS nvGpuOpsDeviceDestroy(struct gpuDevice *device)
     }
 
     mapDestroy(&device->kern2PhysDescrMap);
+
+    if (device->pChannelApiWaiters != NULL)
+        portSyncSemaphoreDestroy(device->pChannelApiWaiters);
 
     if (device->pPagingChannelRpcMutex != NULL)
         portSyncMutexDestroy(device->pPagingChannelRpcMutex);
@@ -7836,10 +7893,24 @@ NV_STATUS nvGpuOpsGetGpuIds(const NvU8 *pUuid,
     THREAD_STATE_NODE threadState;
     NV0000_CTRL_GPU_GET_UUID_INFO_PARAMS gpuIdInfoParams = {{0}};
     NvHandle clientHandle = 0;
+    NvU32 apiLockFlags = RMAPI_LOCK_FLAGS_NONE;
+    NvU32 diag = 0;
     RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
 
+    //
+    // UUID lookup only reads the cached GPU identity. It does not need the
+    // all-GPU lock or an exclusive API lock, so do not make every caller of
+    // this path wait behind unrelated RM operations. The temporary client
+    // allocation still requires the API lock for WRITE and is serialized by
+    // the RM semaphore below.
+    //
+    if (osReadRegistryDword(NULL, NV_REG_STR_RM_GPU_IDS_API_LOCK_READ, &diag) == NV_OK &&
+        diag == 1)
+        apiLockFlags = RMAPI_LOCK_FLAGS_READ;
+
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
-    nvStatus = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_NONE, NV01_NULL_OBJECT, NULL, &acquiredLocks);
+    nvStatus = _nvGpuOpsLocksAcquire(apiLockFlags,
+                                     NV01_NULL_OBJECT, NULL, 0, 0, 0, &acquiredLocks);
     if (nvStatus != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -10305,10 +10376,10 @@ NV_STATUS nvGpuOpsRetainChannel(struct gpuAddressSpace *vaSpace,
         return NV_ERR_INVALID_ARGUMENT;
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
-    status = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
-                                      hClient,
-                                      &pClient,
-                                      &acquiredLocks);
+    status = _nvGpuOpsChannelLocksAcquire(vaSpace->device,
+                                          hClient,
+                                          &pClient,
+                                          &acquiredLocks);
     if (status != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -10538,10 +10609,10 @@ void nvGpuOpsReleaseChannel(gpuRetainedChannel *retainedChannel)
     THREAD_STATE_NODE threadState;
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
     // TODO can we lock fewer GPUS with Channel information?
-    if (_nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
-                                 retainedChannel->session->handle,
-                                 NULL,
-                                 &acquiredLocks) != NV_OK)
+    if (_nvGpuOpsChannelLocksAcquire(retainedChannel->device,
+                                     retainedChannel->session->handle,
+                                     NULL,
+                                     &acquiredLocks) != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
         return;
@@ -11018,10 +11089,10 @@ NV_STATUS nvGpuOpsBindChannelResources(gpuRetainedChannel *retainedChannel,
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
-    status = _nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
-                                      retainedChannel->session->handle,
-                                      NULL,
-                                      &acquiredLocks);
+    status = _nvGpuOpsChannelLocksAcquire(retainedChannel->device,
+                                          retainedChannel->session->handle,
+                                          NULL,
+                                          &acquiredLocks);
     if (status != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
@@ -11111,10 +11182,10 @@ void nvGpuOpsStopChannel(gpuRetainedChannel *retainedChannel,
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
 
-    if (_nvGpuOpsLocksAcquireAll(RMAPI_LOCK_FLAGS_READ,
-                                 retainedChannel->session->handle,
-                                 NULL,
-                                 &acquiredLocks) != NV_OK)
+    if (_nvGpuOpsChannelLocksAcquire(retainedChannel->device,
+                                     retainedChannel->session->handle,
+                                     NULL,
+                                     &acquiredLocks) != NV_OK)
     {
         threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
         return;
